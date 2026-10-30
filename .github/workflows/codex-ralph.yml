@@ -1,0 +1,62 @@
+name: Codex Ralph
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+
+permissions:
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: codex-ralph-${{ github.event.workflow_run.head_repository.id }}-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const run = context.payload.workflow_run;
+            let linked = run.pull_requests || [];
+            if (linked.length === 0 && run.head_repository?.owner?.login && run.head_branch) {
+              linked = await github.paginate(github.rest.pulls.list, {
+                ...context.repo,
+                state: 'open',
+                head: `${run.head_repository.owner.login}:${run.head_branch}`,
+                per_page: 100,
+              });
+              linked = linked.filter(pr => pr.head.sha === run.head_sha);
+            }
+            if (linked.length !== 1) {
+              core.info(`Nombre de PR liées : ${linked.length} ; aucune relance.`);
+              return;
+            }
+            const number = linked[0].number;
+            const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: number });
+            if (pr.state !== 'open' || pr.head.sha !== run.head_sha) {
+              core.info('PR fermée ou commit dépassé ; aucune relance.');
+              return;
+            }
+            const marker = '<!-- codex-ralph -->';
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              ...context.repo, issue_number: number, per_page: 100,
+            });
+            const count = comments.filter(comment => (comment.body || '').includes(marker)).length;
+            if (count >= 10) {
+              core.info('Plafond de 10 relances atteint.');
+              return;
+            }
+            await github.rest.issues.createComment({
+              ...context.repo,
+              issue_number: number,
+              body: `${marker}\n@codex La CI a échoué (relance ${count + 1}/10). ` +
+                `Lis les logs du dernier run (${run.html_url}), corrige la cause, ` +
+                'fais passer les tests sans les affaiblir, puis pousse un commit.',
+            });
